@@ -371,6 +371,18 @@ pub(super) fn candidates(role: &str) -> Vec<(String, u32)> {
             add(home_fonts(carlito), 0);
             add(format!("{mac_sup}/{arial_mac}"), 0);
             add(format!("{win}\\{arial_win}"), 0);
+            // OpenHarmony ships HarmonyOS Sans SC for its UI; it stands in for the cell faces
+            // where Calibri, Arial and the Linux families are absent. Maths keeps its OpenType
+            // maths font below: a text face would set formulae in the wrong glyphs.
+            match role {
+                "cell" => {
+                    add("/system/fonts/HarmonyOS_Sans_SC.ttf".into(), 0);
+                    add("/system/fonts/HarmonyOS_Sans_SC_Regular.ttf".into(), 0);
+                }
+                "cell-bold" => add("/system/fonts/HarmonyOS_Sans_SC_Bold.ttf".into(), 0),
+                "cell-italic" => add("/system/fonts/HarmonyOS_Sans_SC_Italic.ttf".into(), 0),
+                _ => add("/system/fonts/HarmonyOS_Sans_SC_Bold_Italic.ttf".into(), 0),
+            }
             for p in in_dirs(&lin, &[&format!("liberation/{lib}"), &format!("dejavu/{dejavu}")]) {
                 add(p, 0);
             }
@@ -638,6 +650,26 @@ fn append_craft_faces(fonts: &mut FontDefinitions) {
 #[cfg(test)]
 mod font_binding_tests {
     use super::*;
+
+    /// OpenHarmony's system fonts stand in for the cell faces but never for maths, whose
+    /// OpenType maths font a text face cannot replace.
+    #[test]
+    fn ohos_font_candidates_cover_cell_styles() {
+        let paths = |role: &str| -> Vec<String> { candidates(role).into_iter().map(|(path, _)| path).collect() };
+        for (role, wanted) in [
+            ("cell", "/system/fonts/HarmonyOS_Sans_SC.ttf"),
+            ("cell", "/system/fonts/HarmonyOS_Sans_SC_Regular.ttf"),
+            ("cell-bold", "/system/fonts/HarmonyOS_Sans_SC_Bold.ttf"),
+            ("cell-italic", "/system/fonts/HarmonyOS_Sans_SC_Italic.ttf"),
+            ("cell-bold-italic", "/system/fonts/HarmonyOS_Sans_SC_Bold_Italic.ttf"),
+        ] {
+            let list = paths(role);
+            assert!(list.iter().any(|path| path == wanted), "{role} candidates include {wanted}");
+        }
+        for role in ["math", "math-italic", "math-bold"] {
+            assert!(paths(role).iter().all(|path| !path.starts_with("/system/fonts")), "{role} must not fall back to a text system font");
+        }
+    }
 
     /// Synthetic bytes make this metadata check independent of the host's installed fonts.
     #[test]

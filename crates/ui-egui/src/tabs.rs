@@ -16,6 +16,44 @@ fn rename_needs_focus(has_focus: bool, lost_focus: bool) -> bool {
     !has_focus && !lost_focus
 }
 
+/// What the rename field saw this pass.
+#[derive(Clone, Copy, Debug, Default)]
+struct RenameSignals {
+    has_focus: bool,
+    lost_focus: bool,
+    enter: bool,
+    /// An IME is composing: Enter picks its candidate, it does not commit the field.
+    composing: bool,
+    escape: bool,
+}
+
+/// What the rename field does this pass.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum RenameOutcome {
+    /// The field stays open.
+    Editing,
+    /// The field closes and the sheet keeps its name.
+    Keep,
+    /// The field closes and the sheet takes this name.
+    Commit(String),
+}
+
+/// Enter commits only while the field has focus and no IME is composing, and a lost focus (Enter or a
+/// click away) commits too: one outcome, so the sheet is renamed once. Escape, an unchanged name and
+/// an empty name keep the original; an Enter that picks an IME candidate is not a commit.
+fn rename_outcome(signals: RenameSignals, typed: &str, name: &str) -> RenameOutcome {
+    let closing = signals.lost_focus || (signals.has_focus && signals.enter && !signals.composing);
+    if !closing {
+        return RenameOutcome::Editing;
+    }
+    if signals.escape || typed.trim().is_empty() || typed == name { RenameOutcome::Keep } else { RenameOutcome::Commit(typed.to_owned()) }
+}
+
+/// Whether an IME preedit is active this pass; Enter then belongs to the IME, not the field.
+fn ime_composing(ui: &Ui) -> bool {
+    ui.input(|i| i.events.iter().any(|event| matches!(event, egui::Event::Ime(egui::ImeEvent::Preedit { text, .. }) if !text.is_empty())))
+}
+
 /// Rows of the All Sheets navigator as `(workbook index, name)`. Hidden sheets stay out, like on the tab strip:
 /// Unhide is the way to reach them.
 fn navigator_items(sheets: &[Arc<Sheet>]) -> Vec<(String, String)> {
@@ -269,14 +307,31 @@ pub fn sheet_tabs(app: &mut SheetApp, ui: &mut Ui) {
                                             .add(egui::TextEdit::singleline(&mut text).font(theme::ui_font(13.0)).desired_width(r.width() - 12.0))
                                             .accessible_name(app.ui.language.tr("Sheet Name"));
                                         app.grid.rename_text = text.clone();
-                                        if rename_needs_focus(ed.has_focus(), ed.lost_focus()) {
+                                        let signals = RenameSignals {
+                                            has_focus: ed.has_focus(),
+                                            lost_focus: ed.lost_focus(),
+                                            enter: ui.input(|i| i.key_pressed(egui::Key::Enter)),
+                                            composing: ime_composing(ui),
+                                            escape: crate::framework::escape_pressed(ui.ctx()),
+                                        };
+                                        if rename_needs_focus(signals.has_focus, signals.lost_focus) {
                                             ed.request_focus();
                                         }
-                                        if ed.lost_focus() {
-                                            if !crate::framework::escape_pressed(ui.ctx()) && text != name {
-                                                app.run_or_alert("sheet.rename", json!({"sheet": i, "name": text}));
+                                        match rename_outcome(signals, &text, &name) {
+                                            RenameOutcome::Editing => {}
+                                            RenameOutcome::Keep => {
+                                                if signals.has_focus {
+                                                    ed.surrender_focus();
+                                                }
+                                                app.grid.renaming_tab = None;
                                             }
-                                            app.grid.renaming_tab = None;
+                                            RenameOutcome::Commit(new_name) => {
+                                                if signals.has_focus {
+                                                    ed.surrender_focus();
+                                                }
+                                                app.run_or_alert("sheet.rename", json!({"sheet": i, "name": new_name}));
+                                                app.grid.renaming_tab = None;
+                                            }
                                         }
                                     } else {
                                         ui.painter().text(r.center(), Align2::CENTER_CENTER, &name, font, if active { t.accent } else { t.text });
@@ -600,8 +655,8 @@ fn status_bar_menu(app: &mut SheetApp, ui: &mut Ui) {
 #[cfg(test)]
 mod tests {
     use super::{
-        MIN_TRACK, NEW_SHEET_WIDTH, SPLIT_WIDTH, activate_sheet, dragged_share, drop_copies_sheet, edge_sheet, navigator_items, rename_needs_focus,
-        tab_drop,
+        MIN_TRACK, NEW_SHEET_WIDTH, RenameOutcome, RenameSignals, SPLIT_WIDTH, activate_sheet, dragged_share, drop_copies_sheet, edge_sheet,
+        navigator_items, rename_needs_focus, rename_outcome, tab_drop,
     };
     use crate::SheetApp;
     use egui::Modifiers;
@@ -711,6 +766,35 @@ mod tests {
         assert!(rename_needs_focus(false, false), "first frame: grab focus");
         assert!(!rename_needs_focus(true, false), "already focused: do not ask again");
         assert!(!rename_needs_focus(false, true), "Enter or click-away: must not take focus back");
+    }
+
+    #[test]
+    fn rename_commits_on_enter_with_focus() {
+        let focused_enter = RenameSignals { has_focus: true, enter: true, ..Default::default() };
+        assert_eq!(rename_outcome(focused_enter, "Q3", "Q4"), RenameOutcome::Commit("Q3".into()), "Enter in the focused field takes the typed name");
+        assert_eq!(
+            rename_outcome(RenameSignals { has_focus: true, ..Default::default() }, "Q3", "Q4"),
+            RenameOutcome::Editing,
+            "typing keeps the field open"
+        );
+        assert_eq!(
+            rename_outcome(RenameSignals { enter: true, ..Default::default() }, "Q3", "Q4"),
+            RenameOutcome::Editing,
+            "Enter without focus does not commit"
+        );
+        assert_eq!(rename_outcome(focused_enter, "", "Q4"), RenameOutcome::Keep, "an empty name keeps the original");
+        assert_eq!(rename_outcome(focused_enter, "Q4", "Q4"), RenameOutcome::Keep, "an unchanged name keeps it");
+        assert_eq!(rename_outcome(RenameSignals { escape: true, ..focused_enter }, "Q3", "Q4"), RenameOutcome::Keep, "Escape keeps the original");
+        assert_eq!(
+            rename_outcome(RenameSignals { lost_focus: true, ..Default::default() }, "Q3", "Q4"),
+            RenameOutcome::Commit("Q3".into()),
+            "a click away commits the typed name"
+        );
+        assert_eq!(
+            rename_outcome(RenameSignals { composing: true, ..focused_enter }, "Q3", "Q4"),
+            RenameOutcome::Editing,
+            "Enter during IME composition keeps typing"
+        );
     }
 
     #[test]
