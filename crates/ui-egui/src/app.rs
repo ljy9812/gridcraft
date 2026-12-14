@@ -592,6 +592,17 @@ mod lifecycle_tests {
     }
 
     #[test]
+    /// A launch with no workbook open (the OpenHarmony host relies on this, `host/ohos.rs`) lands
+    /// on a blank sheet instead of an empty window: logic opens one when none is active.
+    fn a_logic_tick_opens_a_blank_workbook_when_none_is_active() {
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new(Session::new(), Services::default());
+        assert!(app.session.active().is_none(), "no workbook open before the first tick");
+        let _ = ctx.run_logic(&egui::RawInput::default(), |ctx| app.logic(ctx));
+        assert!(app.session.active().is_some(), "logic opens a blank workbook");
+    }
+
+    #[test]
     /// A hidden tick surfaces a failed print job in the app message.
     fn a_logic_only_tick_polls_printing_feedback() {
         let ctx = egui::Context::default();
