@@ -372,16 +372,33 @@ pub(super) fn candidates(role: &str) -> Vec<(String, u32)> {
             add(format!("{mac_sup}/{arial_mac}"), 0);
             add(format!("{win}\\{arial_win}"), 0);
             // OpenHarmony ships HarmonyOS Sans SC for its UI; it stands in for the cell faces
-            // where Calibri, Arial and the Linux families are absent. Maths keeps its OpenType
-            // maths font below: a text face would set formulae in the wrong glyphs.
+            // where Calibri, Arial and the Linux families are absent. Some builds carry only the
+            // non-SC cut (and its italic), so those come next. Where a bold or italic face is
+            // missing altogether, `build_role_chain` falls back to the regular cell face and
+            // has the grid imitate the style (#35, #36). Maths keeps its OpenType maths font
+            // below: a text face would set formulae in the wrong glyphs.
             match role {
                 "cell" => {
                     add("/system/fonts/HarmonyOS_Sans_SC.ttf".into(), 0);
                     add("/system/fonts/HarmonyOS_Sans_SC_Regular.ttf".into(), 0);
+                    add("/system/fonts/HarmonyOS_Sans.ttf".into(), 0);
+                    add("/system/fonts/HarmonyOS_Sans_Regular.ttf".into(), 0);
                 }
-                "cell-bold" => add("/system/fonts/HarmonyOS_Sans_SC_Bold.ttf".into(), 0),
-                "cell-italic" => add("/system/fonts/HarmonyOS_Sans_SC_Italic.ttf".into(), 0),
-                _ => add("/system/fonts/HarmonyOS_Sans_SC_Bold_Italic.ttf".into(), 0),
+                "cell-bold" => {
+                    add("/system/fonts/HarmonyOS_Sans_SC_Bold.ttf".into(), 0);
+                    add("/system/fonts/HarmonyOS_Sans_Bold.ttf".into(), 0);
+                    add("/system/fonts/HarmonyOS_Sans_Semibold.ttf".into(), 0);
+                }
+                "cell-italic" => {
+                    add("/system/fonts/HarmonyOS_Sans_SC_Italic.ttf".into(), 0);
+                    add("/system/fonts/HarmonyOS_Sans_Italic.ttf".into(), 0);
+                    add("/system/fonts/HarmonyOS_Sans_Condensed_Italic.ttf".into(), 0);
+                }
+                _ => {
+                    add("/system/fonts/HarmonyOS_Sans_SC_Bold_Italic.ttf".into(), 0);
+                    add("/system/fonts/HarmonyOS_Sans_Bold_Italic.ttf".into(), 0);
+                    add("/system/fonts/HarmonyOS_Sans_Condensed_Bold_Italic.ttf".into(), 0);
+                }
             }
             for p in in_dirs(&lin, &[&format!("liberation/{lib}"), &format!("dejavu/{dejavu}")]) {
                 add(p, 0);
@@ -577,6 +594,18 @@ fn build_role_chain(
     let refs: Vec<(&str, u32)> = paths.iter().map(|(p, i)| (p.as_str(), *i)).collect();
     let mut chain: Vec<String> = Vec::new();
     let loaded = if system { try_load(&refs) } else { None };
+    // A cell role whose own bold/italic face didn't load falls back to the regular cell face, so
+    // the grid imitates the missing weight or slant instead of showing plain text (#35, #36).
+    let cell_style = role == CELL_BOLD || role == CELL_ITALIC || role == CELL_BOLD_ITALIC;
+    if cell_style {
+        let (bold, italic) = match role {
+            CELL_BOLD => (true, false),
+            CELL_ITALIC => (false, true),
+            _ => (true, true),
+        };
+        crate::fonts::set_role_bold(role, bold && loaded.is_none());
+        crate::fonts::set_role_slant(role, italic && loaded.is_none());
+    }
     if let Some(mut fd) = loaded {
         // Helvetica Neue Bold's own TrueType hints close Cyrillic е into ө at 13 pt on a Retina
         // screen (#1184). Core Text never runs them, so this draws it the way macOS does.
@@ -659,16 +688,49 @@ mod font_binding_tests {
         for (role, wanted) in [
             ("cell", "/system/fonts/HarmonyOS_Sans_SC.ttf"),
             ("cell", "/system/fonts/HarmonyOS_Sans_SC_Regular.ttf"),
+            ("cell", "/system/fonts/HarmonyOS_Sans.ttf"),
             ("cell-bold", "/system/fonts/HarmonyOS_Sans_SC_Bold.ttf"),
+            ("cell-bold", "/system/fonts/HarmonyOS_Sans_Bold.ttf"),
             ("cell-italic", "/system/fonts/HarmonyOS_Sans_SC_Italic.ttf"),
+            ("cell-italic", "/system/fonts/HarmonyOS_Sans_Italic.ttf"),
             ("cell-bold-italic", "/system/fonts/HarmonyOS_Sans_SC_Bold_Italic.ttf"),
+            ("cell-bold-italic", "/system/fonts/HarmonyOS_Sans_Bold_Italic.ttf"),
         ] {
             let list = paths(role);
             assert!(list.iter().any(|path| path == wanted), "{role} candidates include {wanted}");
         }
+        // The SC cut leads where it exists; the non-SC cut is only a fallback for images without it.
+        for (role, sc, plain) in [
+            ("cell", "/system/fonts/HarmonyOS_Sans_SC.ttf", "/system/fonts/HarmonyOS_Sans.ttf"),
+            ("cell-bold", "/system/fonts/HarmonyOS_Sans_SC_Bold.ttf", "/system/fonts/HarmonyOS_Sans_Bold.ttf"),
+            ("cell-italic", "/system/fonts/HarmonyOS_Sans_SC_Italic.ttf", "/system/fonts/HarmonyOS_Sans_Italic.ttf"),
+        ] {
+            let list = paths(role);
+            let at = |p: &str| list.iter().position(|path| path == p);
+            assert!(at(sc) < at(plain), "{role} prefers the SC face over the plain one");
+        }
         for role in ["math", "math-italic", "math-bold"] {
             assert!(paths(role).iter().all(|path| !path.starts_with("/system/fonts")), "{role} must not fall back to a text system font");
         }
+    }
+
+    /// When no bold or italic cell face is available, the bold/italic roles fall back to the
+    /// regular face and say so, so the grid imitates the weight or slant (#35, #36).
+    #[test]
+    fn cell_roles_imitate_weights_their_face_lacks() {
+        let _g = crate::fonts::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        font_definitions_impl(crate::i18n::Language::En, Vec::new(), false);
+        let regular = cell_family("Calibri", false, false);
+        assert!(!crate::fonts::family_is_emboldened(&regular), "regular text is not thickened");
+        assert!(!crate::fonts::family_is_slanted(&regular), "regular text is not slanted");
+        let bold = cell_family("Calibri", true, false);
+        assert!(crate::fonts::family_is_emboldened(&bold), "a bold cell with no bold face is thickened");
+        assert!(!crate::fonts::family_is_slanted(&bold));
+        let italic = cell_family("Calibri", false, true);
+        assert!(crate::fonts::family_is_slanted(&italic), "an italic cell with no italic face is slanted");
+        assert!(!crate::fonts::family_is_emboldened(&italic));
+        let both = cell_family("Calibri", true, true);
+        assert!(crate::fonts::family_is_emboldened(&both) && crate::fonts::family_is_slanted(&both));
     }
 
     /// Synthetic bytes make this metadata check independent of the host's installed fonts.

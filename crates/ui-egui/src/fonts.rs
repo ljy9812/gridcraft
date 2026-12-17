@@ -432,6 +432,30 @@ pub fn is_emboldened(family: &str, italic: bool) -> bool {
     is_synthetic(&role_key(family, true, italic), BOLD)
 }
 
+/// Records that a built-in role family (`cell-bold`, `cell-italic`, …) draws its italic
+/// synthetically because its own face was not found.
+pub(crate) fn set_role_slant(role: &str, on: bool) {
+    set_synthetic(role, SLANT, on);
+}
+
+/// Records that a built-in role family draws its bold synthetically because its own face was not
+/// found.
+pub(crate) fn set_role_bold(role: &str, on: bool) {
+    set_synthetic(role, BOLD, on);
+}
+
+/// Does text drawn in this role family have to be slanted (its face has no italic)? Covers both
+/// installed families ([`role_key`]) and the built-in cell roles [`cell_family`](crate::theme::cell_family)
+/// names when a platform lacks the bold or italic face.
+pub fn family_is_slanted(family: &egui::FontFamily) -> bool {
+    matches!(family, egui::FontFamily::Name(name) if is_synthetic(name, SLANT))
+}
+
+/// Does text drawn in this role family have to be thickened (its face has no bold)?
+pub fn family_is_emboldened(family: &egui::FontFamily) -> bool {
+    matches!(family, egui::FontFamily::Name(name) if is_synthetic(name, BOLD))
+}
+
 /// Serializes tests that mutate the process-wide bound-family registry.
 #[cfg(test)]
 pub(crate) static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
