@@ -1247,6 +1247,34 @@ fn failed_destination_metadata_does_not_widen_a_saved_copy() {
     assert!(std::fs::symlink_metadata(dangling).unwrap().file_type().is_symlink());
 }
 
+/// OHOS saves through the path-based std fallback because seccomp makes cap-std crash there;
+/// it must replace the leaf atomically, keep an existing destination's permissions, and leave
+/// no temporary file behind.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn path_based_save_replaces_the_destination_and_keeps_its_mode() {
+    let dir = tempfile::tempdir().unwrap();
+    let dest = dir.path().join("saved.txt");
+    std::fs::write(&dest, b"old").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o640)).unwrap();
+    }
+    super::atomic_write_std(dest.to_str().unwrap(), b"new saved").unwrap();
+    assert_eq!(std::fs::read(&dest).unwrap(), b"new saved");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(std::fs::metadata(&dest).unwrap().permissions().mode() & 0o777, 0o640);
+    }
+    let entries: Vec<_> = std::fs::read_dir(dir.path()).unwrap().map(|e| e.unwrap().file_name()).collect();
+    assert_eq!(entries, vec![std::ffi::OsString::from("saved.txt")], "save left temporary files behind");
+    let fresh = dir.path().join("fresh.txt");
+    super::atomic_write_std(fresh.to_str().unwrap(), b"fresh").unwrap();
+    assert_eq!(std::fs::read(&fresh).unwrap(), b"fresh");
+}
+
 #[test]
 fn json_without_sheets_keeps_its_text_defaults() -> std::result::Result<(), Box<dyn std::error::Error>> {
     // Saved and opened as GridCraft JSON, with the sheet list emptied in between: the reset to a

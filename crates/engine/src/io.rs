@@ -1051,6 +1051,103 @@ fn script_sandbox_check(path: &str) -> Result<()> {
 #[cfg(not(target_arch = "wasm32"))]
 const MAX_READ_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
+
+/// OHOS saves through ordinary path-based std I/O: its seccomp policy rejects `openat2`
+/// with SIGSYS, and `cap-std`'s `open_beneath` resolves relative paths through that syscall.
+/// The OHOS app runs unconfined, so there is no automation root handle to pin.
+#[cfg(all(not(target_arch = "wasm32"), target_env = "ohos"))]
+pub fn write_file(path: &str, bytes: &[u8]) -> Result<()> {
+    script_sandbox_check(path)?;
+    crate::file_access::check_write(path).map_err(EngineError::Other)?;
+    atomic_write_std(path, bytes).map_err(|e| EngineError::Other(format!("{path}: {e}")))
+}
+
+/// The save sequence of [`atomic_write`] expressed with path-based std calls, for OHOS and
+/// for host tests of that path.
+#[cfg(all(not(target_arch = "wasm32"), any(target_env = "ohos", test)))]
+fn atomic_write_std(path: &str, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+
+    if matches!(path.rsplit(std::path::is_separator).next(), Some("" | "." | "..")) {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "not a file path"));
+    }
+    let absolute = std::path::absolute(path)?;
+    if absolute.file_name().is_none() {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "not a file path"));
+    }
+    let parent = absolute.parent().ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "no parent directory"))?;
+    let prior_meta = match std::fs::metadata(&absolute) {
+        Ok(meta) => Some(meta),
+        // Only an absent leaf is new; a dangling or unresolvable symlink is not permission
+        // to replace an existing destination with the ordinary creation mode.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => match std::fs::symlink_metadata(&absolute) {
+            Err(leaf) if leaf.kind() == std::io::ErrorKind::NotFound => None,
+            Ok(leaf) if leaf.is_file() => Some(leaf),
+            _ => return Err(e),
+        },
+        Err(e) => return Err(e),
+    };
+    #[cfg(not(unix))]
+    let prior = prior_meta.as_ref().map(|m| m.permissions());
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.mode(if prior_meta.is_some() { 0o600 } else { 0o644 });
+    }
+    let mut created = None;
+    for _ in 0..32 {
+        let mut random = [0u8; 16];
+        getrandom::fill(&mut random).map_err(std::io::Error::other)?;
+        let suffix = u128::from_le_bytes(random);
+        let tmp = format!(".gridcraft-{suffix:032x}.sctmp");
+        match opts.open(parent.join(&tmp)) {
+            Ok(file) => {
+                created = Some((tmp, file));
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    let (tmp, mut file) = created.ok_or_else(|| std::io::Error::new(std::io::ErrorKind::AlreadyExists, "cannot create a unique save file"))?;
+    let tmp_path = parent.join(&tmp);
+    // Restore the old group before its mode; a failed group restore must not grant access to
+    // the saving user's different group.
+    #[cfg(unix)]
+    if let Some(m) = &prior_meta {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+        let _ = std::os::unix::fs::fchown(&file, None, Some(m.gid()));
+        let group_kept = file.metadata().map(|now| now.gid() == m.gid()).inspect_err(|_| {
+            let _ = std::fs::remove_file(&tmp_path);
+        })?;
+        if let Some(mode) = restored_mode(m.mode(), group_kept) {
+            let _ = file.set_permissions(std::fs::Permissions::from_mode(mode));
+        }
+    }
+    #[cfg(not(unix))]
+    if let Some(p) = prior {
+        let _ = file.set_permissions(p);
+    }
+    let result = file
+        .write_all(bytes)
+        .and_then(|()| file.flush())
+        .and_then(|()| file.sync_all().or_else(|e| if full_sync_unsupported(&e) { Ok(()) } else { Err(e) }));
+    drop(file);
+    let result = result.and_then(|()| std::fs::rename(&tmp_path, &absolute));
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp_path);
+    }
+    #[cfg(unix)]
+    if result.is_ok()
+        && let Ok(directory) = std::fs::File::open(parent)
+    {
+        let _ = directory.sync_all();
+    }
+    result
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 pub fn read_file(path: &str) -> Result<Vec<u8>> {
     use std::io::Read;
@@ -1076,7 +1173,7 @@ pub fn read_file(path: &str) -> Result<Vec<u8>> {
     Err(EngineError::Other(format!("{path}: no file system in the browser")))
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), not(target_env = "ohos")))]
 pub fn write_file(path: &str, bytes: &[u8]) -> Result<()> {
     script_sandbox_check(path)?;
     let roots = crate::file_access::current();
@@ -1095,7 +1192,7 @@ pub fn write_file(path: &str, bytes: &[u8]) -> Result<()> {
 
 /// Each save owns an exclusively created, unpredictable temporary name. A stale temporary
 /// file never blocks a later save; creation, cleanup and rename stay on the pinned directory.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), not(target_env = "ohos")))]
 fn atomic_write(
     dir: &cap_std::fs::Dir,
     name: &std::ffi::OsStr,

@@ -256,7 +256,7 @@ pub(crate) fn open_read(path: &str) -> Result<std::fs::File, String> {
 
 /// Pin the save's parent directory before creating its temporary file. Both creation and
 /// rename are relative to this same handle, even if its ambient path is replaced meanwhile.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), not(target_env = "ohos")))]
 pub(crate) fn write_parent(path: &str, roots: Option<&AutomationRoots>) -> Result<(cap_std::fs::Dir, OsString), String> {
     // Path::file_name normalizes these final components before splitting off the parent.
     if matches!(path.rsplit(std::path::is_separator).next(), Some("" | "." | "..")) {
@@ -287,7 +287,7 @@ pub(crate) fn write_parent(path: &str, roots: Option<&AutomationRoots>) -> Resul
     result.map_err(|e| format!("{path}: {e}"))
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), not(target_env = "ohos")))]
 fn parent_in(dir: &cap_std::fs::Dir, relative: &Path) -> std::io::Result<(cap_std::fs::Dir, OsString)> {
     let name = relative.file_name().ok_or(std::io::ErrorKind::InvalidInput)?.to_os_string();
     let parent = relative.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
